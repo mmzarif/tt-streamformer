@@ -1,0 +1,53 @@
+# Tiny Tapeout project information
+project:
+  title:        "StreamFormer: weight-streaming transformer"
+  author:       "Mustahsin Zarif"
+  discord:      ""
+  description:  "Int4 transformer inference engine; weights stream from QSPI flash, KV cache lives in QSPI PSRAM"
+  language:     "Verilog"
+  clock_hz:     40000000
+
+  # How many tiles your design occupies? A single tile is about 167x108 uM.
+  tiles: "2x2"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2 or 8x2
+
+  top_module:  "tt_um_mmzarif_streamformer"
+
+  source_files:
+    - "project.v"
+    - "sf_core.v"
+    - "sf_qspi.v"
+    - "sf_icg.v"
+
+pinout:
+  # Inputs
+  ui[0]: "token_in[0]"
+  ui[1]: "token_in[1]"
+  ui[2]: "token_in[2]"
+  ui[3]: "token_in[3]"
+  ui[4]: "token_in[4]"
+  ui[5]: "token_in[5]"
+  ui[6]: "token_in[6]"
+  ui[7]: "start (rising edge)"
+
+  # Outputs
+  uo[0]: "token_out[0]"
+  uo[1]: "token_out[1]"
+  uo[2]: "token_out[2]"
+  uo[3]: "token_out[3]"
+  uo[4]: "token_out[4]"
+  uo[5]: "token_out[5]"
+  uo[6]: "token_out[6]"
+  uo[7]: "ready"
+
+  # Bidirectional pins (TT QSPI Pmod)
+  uio[0]: "flash CS#"
+  uio[1]: "SD0"
+  uio[2]: "SD1"
+  uio[3]: "SCK"
+  uio[4]: "SD2"
+  uio[5]: "SD3"
+  uio[6]: "PSRAM A CS#"
+  uio[7]: "PSRAM B CS# (held high)"
+
+# Do not change!
+yaml_version: 6
