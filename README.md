@@ -1,8 +1,8 @@
 ![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg)
 
-# StreamFormer: a transformer on 2x2 Tiny Tapeout tiles
+# StreamFormer: a transformer on 3x2 Tiny Tapeout tiles
 
-A complete int4 transformer inference engine that fits in **2x2 Tiny Tapeout tiles** (Sky130). There's no on-chip weight storage. Weights **stream from QSPI flash** one 4-bit nibble per SCK cycle into a single shared 12×4 MAC, and the **KV cache lives in QSPI PSRAM**. Feed it a token and it returns the predicted next token. A QAT-trained character-level Tiny Shakespeare model is included.
+A complete int4 transformer inference engine that hardens in **3x2 Tiny Tapeout tiles** (Sky130; a 2x2 attempt is on the `try-2x2-20mhz` branch). There's no on-chip weight storage. Weights **stream from QSPI flash** one 4-bit nibble per SCK cycle into a single shared 12×4 MAC, and the **KV cache lives in QSPI PSRAM**. Feed it a token and it returns the predicted next token. A QAT-trained character-level Tiny Shakespeare model is included.
 
 ```
  QSPI flash ──weights (4b/clk)──►┌──────────┐  ┌──────────┐  ┌───────────┐
@@ -22,7 +22,7 @@ A complete int4 transformer inference engine that fits in **2x2 Tiny Tapeout til
 | Decoding | greedy argmax, or **on-chip Gumbel-max sampling** (16-bit LFSR + 16-entry −ln(−ln U) table) with temperature set from the flash header |
 | On-chip state | 640 bits total, independent of depth, FFN width and context |
 | Area (yosys + abc, Sky130 HD) | **40,444 µm²** with \_1 cells (≈53.8k at the \_2 drive the TT flow maps to), 5 ICGs, 912 flops |
-| Throughput (RTL sim) | trained 4-layer model, vocab 65: **1,284 tok/s at 50 MHz** over a 31-token generation (about 1,030 at 40 MHz). Slows linearly with context as K/V reads grow |
+| Throughput (RTL sim) | trained 4-layer model, vocab 65: 1,284 tok/s at 50 MHz over a 31-token generation, so **about 510 tok/s at the 20 MHz sign-off clock**. Slows linearly with context as K/V reads grow |
 | Verification | RTL **and** gate-level netlist match the Python integer model bit for bit, internal residual stream included |
 
 ## What it generates
@@ -94,8 +94,8 @@ PSRAM:   nibble address {layer[3:0], head, pos[6:0], k0..k7, v0..v7}
 
 ## Status / known risks
 
-- **Not yet hardened by the TT flow.** Area is from yosys + abc against the Sky130 HD liberty file; `config.json` sets 75% placement density and a 25 ns clock (40 MHz). The GDS action on this repo is the real check.
-- Unbuffered abc timing estimate is about 15 ns at the typical corner. The longest path is the attention score → ALiBi → exponent chain.
+- **Hardened by the TT flow at 3x2, 20 MHz.** LVS is clean, there are no hold violations, and setup is met at the typical and fast corners. The slow corner (ss, 100 °C, 1.60 V) misses setup on a few endpoints, so run below about 15 MHz if you need worst-case margin. The TT gate-level test also passes on the routed netlist.
+- **2x2 doesn't close yet.** Synthesis maps to `_2` drive cells (about 52k µm²), leaving no room for timing-repair and hold buffers. The critical path is mac → post-scale multiply/shift → ALiBi → max → exponent. Pipelining the post-scale unit is the next step toward 2x2 or a faster clock.
 - The clock gates instantiate `sky130_fd_sc_hd__dlclkp_1` directly, so this RTL is Sky130-specific. For IHP or GF, swap `sf_icg.v` for the PDK's gate, or a hold-mux version (about +7k µm²).
 - The host script follows the ttboard SDK but hasn't been run on hardware.
 
