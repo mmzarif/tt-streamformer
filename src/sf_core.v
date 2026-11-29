@@ -264,12 +264,17 @@ module sf_core (
   sf_ring #(.W(19), .N(8))  u_a1 (.clk(clk), .rot(a_acc &&  a_sel), .tail(a_tail), .head(a1_hd));
 
   // ------------------------------------------------------------ sequencer
-  // control registers below are reset; datapath registers are always written before use
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      st <= S_IDLE; start_s <= 1'b0; start_q <= 1'b0; t <= 7'd0; tok_out <= 7'd0;
-      l <= 4'd0; h <= 1'b0; r <= 7'd0; c <= 4'd0; p <= 7'd0; nret <= 1'b0;  // feed ICG enables
+      // Everything outside the rings is reset: gate-level X-pessimism would otherwise
+      // let an uninitialised datapath register poison the control logic.
+      st <= S_IDLE; start_s <= 1'b0; start_q <= 1'b0; t <= 7'd0; tok_out <= 7'd0; tok <= 7'd0;
+      l <= 4'd0; h <= 1'b0; r <= 7'd0; c <= 4'd0; p <= 7'd0; nret <= 1'b0; fptr <= 21'd0;
       lfsr <= 16'hACE1;
+      nl <= 4'd1; vocab <= 7'd1; s_emb <= 4'd0; al0 <= 4'd0; al1 <= 4'd0; samp <= 4'd0;
+      sq <= 4'd0; sk <= 4'd0; sv <= 4'd0; sa <= 4'd0; so <= 4'd0; swo <= 4'd0; sf1 <= 4'd0; sf2 <= 4'd0;
+      mac <= 20'sd0; best <= 22'sd0; arg <= 7'd0; sum16 <= 16'd0; ne <= 5'd0; nm <= 5'd0;
+      mmax <= -12'sd2048; pv8 <= 8'd0;
     end else begin
       start_s <= start;
       start_q <= start_s;
