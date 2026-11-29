@@ -107,7 +107,7 @@ async def test_streamformer(dut):
         dut._log.info(f"pos {t:3d}: in {seq[t]:3d} -> chip {got:3d}  model {exp:3d}")
         assert got == exp, f"mismatch at position {t}: chip {got} model {exp}"
         if not GATES:  # internal residual stream must match exactly too
-            xs = [sx(dut.user_project.core.g_word[i].xr.value, 12) for i in range(16)]
+            xs = [sx(dut.user_project.core.u_x.w[i].value, 12) for i in range(16)]
             assert xs == tr["x_final"], f"residual mismatch at {t}: {xs} vs {tr['x_final']}"
         if not teacher and t >= n_prompt - 1 and t < n_total - 1:
             seq.append(got)

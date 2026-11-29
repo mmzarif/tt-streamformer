@@ -21,7 +21,7 @@ A complete int4 transformer inference engine that fits in **2x2 Tiny Tapeout til
 | Normalisation | L1 "AbsNorm": 1/Σ\|x\| from a 16-entry lookup, applied after the matmul |
 | Decoding | greedy argmax, or **on-chip Gumbel-max sampling** (16-bit LFSR + 16-entry −ln(−ln U) table) with temperature set from the flash header |
 | On-chip state | 640 bits total, independent of depth, FFN width and context |
-| Area (yosys + abc, Sky130 HD) | **44,166 µm²**, about 58% of a 2x2 tile (48 ICGs, 912 flops) |
+| Area (yosys + abc, Sky130 HD) | **40,444 µm²** with \_1 cells (≈53.8k at the \_2 drive the TT flow maps to), 5 ICGs, 912 flops |
 | Throughput (RTL sim) | trained 4-layer model, vocab 65: **1,284 tok/s at 50 MHz** over a 31-token generation (about 1,030 at 40 MHz). Slows linearly with context as K/V reads grow |
 | Verification | RTL **and** gate-level netlist match the Python integer model bit for bit, internal residual stream included |
 
@@ -46,14 +46,14 @@ With con, tour on in that
 3. **Two-pass attention.** Pass 1 streams K to find the max score. Pass 2 streams K and V together, recomputes each score, and computes p = 255·2^(−Δ/8) with a lookup and a shift. It accumulates p·v and Σp, then normalises once. No score buffer, no online-softmax rescaling.
 4. **FFN with no hidden buffer.** W1 row j and W2 column j sit next to each other in flash, so each hidden unit is computed and immediately scattered into the accumulator.
 5. **One shared post-scale unit** handles normalisation, softmax 1/Σ, residual requantisation and attention scores. A single 1/x lookup is time-shared between AbsNorm and the softmax denominator.
-6. **Clock-gated state buffers.** Each word has one `sky130_fd_sc_hd__dlclkp` clock gate instead of a hold mux on every flop. That saves about 7k µm². The first accumulation into a word overwrites rather than adds, so there's no clear pass.
+6. **Rotating, clock-gated state buffers.** Every buffer access is sequential, so x, q and acc are shift-register rings. Reads come from the head and writes enter the tail as the ring rotates. There are no read multiplexers and no write decode, and one `sky130_fd_sc_hd__dlclkp` gate per ring replaces the hold muxes. q and acc are split into one 8-word ring per head so a head's slice can be swept once per attention position. The first accumulation into a word overwrites rather than adds, so there's no clear pass.
 7. **On-chip sampling.** argmax(logit + g) with Gumbel noise g is an exact sample from softmax(logit). A 16-bit LFSR indexes a 16-entry table of round(16·(−ln(−ln U))), shifted by a header nibble the trainer derives from its learned softmax temperature. The cost is about 22 flops. It's deterministic, so the reference model mirrors it exactly.
 8. **Late-sampling QSPI master** (SCK = clk/2). It reads on the clock edge that drives SCK low, which tolerates pad and clock-to-out delay. It splits PSRAM bursts at 128 nibbles to respect the APS6404's tCEM limit. It releases the whole bus while `rst_n` is low, so the RP2040 can program the flash through the same pins.
 
 ## Repository layout
 
 ```
-src/        RTL: project.v (TT top), sf_core.v (sequencer + datapath), sf_qspi.v, sf_icg.v
+src/        RTL: project.v (TT top), sf_core.v (sequencer + datapath), sf_qspi.v, sf_ring.v, sf_icg.v
 model/      sfmodel.py  bit-exact integer reference model + flash image builder/parser
             train_qat.py  PyTorch QAT trainer (forward computes the exact integer ops)
 test/       cocotb testbench + behavioral QSPI flash/PSRAM models (tCEM and bus-contention checks)

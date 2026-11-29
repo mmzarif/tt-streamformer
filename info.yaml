@@ -17,6 +17,7 @@ project:
     - "sf_core.v"
     - "sf_qspi.v"
     - "sf_icg.v"
+    - "sf_ring.v"
 
 pinout:
   # Inputs

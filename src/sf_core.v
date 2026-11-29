@@ -135,15 +135,26 @@ module sf_core (
     end
   endfunction
 
-  // ------------------------------------------------------------ single read ports
+  // ------------------------------------------------------------ state buffers (rings)
+  // x: one 16-word ring. q and acc: one 8-word ring per head, so a head's
+  // slice can be swept repeatedly (once per attention position).
+  wire signed [11:0] x_rd;
+  wire signed [7:0]  q0_hd, q1_hd;
+  wire signed [18:0] a0_hd, a1_hd;
+
+  // which head-ring a q / acc access targets in the current state
+  reg q_sel, a_sel;
+  always @(*) begin
+    case (st)
+      S_QKVWB:                  begin q_sel = r[3]; a_sel = r[3]; end
+      S_WO, S_FFN2, S_FRES:     begin q_sel = c[3]; a_sel = c[3]; end
+      default:                  begin q_sel = h;    a_sel = h;    end
+    endcase
+  end
+  wire signed [7:0]  q_rd = q_sel ? q1_hd : q0_hd;
+  wire signed [18:0] a_rd = a_sel ? a1_hd : a0_hd;
+
   wire [3:0] hc = {h, c[2:0]};
-  wire [3:0] xi = (st == S_WOWB) ? r[3:0] : c;
-  wire [3:0] qi = (st == S_WO) ? c : hc;
-  wire [3:0] ai = (st == S_FFN2 || st == S_FRES) ? c : (st == S_QKVWB) ? r[3:0] : hc;
-  wire [3:0] qw = (st == S_QKVWB) ? r[3:0] : hc;
-  wire signed [11:0] x_rd = x[xi];
-  wire signed [7:0]  q_rd = q[qi];
-  wire signed [18:0] a_rd = acc[ai];
 
   // ------------------------------------------------------------ shared multiplier
   wire signed [3:0] nib = m_rnib;
@@ -227,35 +238,30 @@ module sf_core (
     endcase
   end
 
-  // ------------------------------------------------------------ state buffers
-  // One write port per buffer; each 16-word buffer is built from clock-gated
-  // words (no reset: every word is written before it is read).
-  wire        x_we = (st == S_EMB && m_ack) || st == S_WOWB || st == S_FRES;
-  wire [11:0] x_wd = (st == S_EMB) ? sat12($signed({{22{nib[3]}}, nib}) <<< s_emb) : x_upd;
-  wire        q_we = (st == S_QKVWB && r < 7'd16) || st == S_ONRM;
-  wire [7:0]  q_wd = sat8(ps);
-  wire        a_we = (st == S_QKVWB && r >= 7'd16) || ((st == S_P2V || st == S_FFN2) && m_ack);
-  wire [18:0] a_wd = (st != S_QKVWB) ? acc_next :
-                     (r < 7'd32)     ? {15'd0, sat4(ps)} : {11'd0, sat4(ps), a_rd[3:0]};
+  // ------------------------------------------------------------ ring control
+  // Rotations per phase are always a multiple of the ring length, so every ring
+  // is back at word 0 whenever a new phase starts.
+  wire x_rot = ((st == S_EMB || st == S_QKV || st == S_FFN1 || st == S_LOG) && m_ack) ||
+               st == S_NORM || st == S_WOWB || st == S_FRES;
+  wire [11:0] x_tail = (st == S_EMB) ? sat12($signed({{22{nib[3]}}, nib}) <<< s_emb) :
+                       (st == S_WOWB || st == S_FRES) ? x_upd : x_rd;
 
-  genvar g;
-  generate
-    for (g = 0; g < 16; g = g + 1) begin : g_word
-      wire gx, gq, ga;
-      reg signed [11:0] xr;
-      reg signed [7:0]  qr;
-      reg signed [18:0] ar;
-      sf_icg icg_x (.clk(clk), .en(x_we && xi == g), .gclk(gx));
-      sf_icg icg_q (.clk(clk), .en(q_we && qw == g), .gclk(gq));
-      sf_icg icg_a (.clk(clk), .en(a_we && ai == g), .gclk(ga));
-      always @(posedge gx) xr <= x_wd;
-      always @(posedge gq) qr <= q_wd;
-      always @(posedge ga) ar <= a_wd;
-      assign x[g]   = xr;
-      assign q[g]   = qr;
-      assign acc[g] = ar;
-    end
-  endgenerate
+  wire q_acc = (st == S_QKVWB && r < 7'd16) || st == S_ONRM ||
+               (((st == S_P1 && !c[3]) || st == S_P2K || st == S_WO) && m_ack);
+  wire q_wr  = st == S_QKVWB || st == S_ONRM;
+  wire [7:0] q_tail = q_wr ? sat8(ps) : q_rd;
+
+  wire a_acc = (st == S_QKVWB && r >= 7'd16) || st == S_ONRM || st == S_FRES ||
+               ((st == S_KVW || st == S_P2V || st == S_FFN2) && m_ack);
+  wire [18:0] a_tail = (st == S_P2V || st == S_FFN2) ? acc_next :
+                       (st != S_QKVWB) ? a_rd :
+                       (r < 7'd32)     ? {15'd0, sat4(ps)} : {11'd0, sat4(ps), a_rd[3:0]};
+
+  sf_ring #(.W(12), .N(16)) u_x  (.clk(clk), .rot(x_rot),           .tail(x_tail), .head(x_rd));
+  sf_ring #(.W(8),  .N(8))  u_q0 (.clk(clk), .rot(q_acc && !q_sel), .tail(q_tail), .head(q0_hd));
+  sf_ring #(.W(8),  .N(8))  u_q1 (.clk(clk), .rot(q_acc &&  q_sel), .tail(q_tail), .head(q1_hd));
+  sf_ring #(.W(19), .N(8))  u_a0 (.clk(clk), .rot(a_acc && !a_sel), .tail(a_tail), .head(a0_hd));
+  sf_ring #(.W(19), .N(8))  u_a1 (.clk(clk), .rot(a_acc &&  a_sel), .tail(a_tail), .head(a1_hd));
 
   // ------------------------------------------------------------ sequencer
   // control registers below are reset; datapath registers are always written before use
