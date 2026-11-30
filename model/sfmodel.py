@@ -12,14 +12,16 @@ Fixed architecture (must match src/sf_core.v):
     F   = 64   FFN hidden width (ReLU)
     CTX = 128  max positions (KV cache region per layer/head = 1 KiB of PSRAM)
 Configurable via the flash header: number of layers (1..15), vocab (1..127),
-all requantisation shifts, ALiBi slopes.
+all requantisation shifts, greedy vs sampled decoding.
+Fixed in hardware: ALiBi slopes (ALIBI) and the sampling noise shift (NOISE_SH).
 
 Number formats
     weights, K/V cache : signed 4-bit
-    residual x         : signed 12-bit (saturating)
+    residual x         : signed XB-bit (saturating)
     q, attention out o : signed 8-bit
     FFN hidden h       : unsigned 8-bit (ReLU, saturating)
     softmax prob p     : unsigned 8-bit, base-2 exponent with 3 fraction bits
+    accumulators       : signed AB-bit, saturating on every add (p.v and h.W2)
 """
 from __future__ import annotations
 
@@ -28,6 +30,11 @@ import random
 from dataclasses import dataclass, field
 
 D, H, DH, F, CTX = 16, 2, 8, 64, 128
+XB = 12          # residual stream width
+AB = 16          # attention / FFN accumulator width (saturating)
+ALIBI = (0, 2)   # per-head slope exponent: bias = (t-p) << ALIBI[h]
+NOISE_SH = 7     # sampled decoding: logit + (GUMBEL_LUT[.] << NOISE_SH)
+S_EMB = XB - 6   # embedding scale: x = E << S_EMB (int4 E uses 1/4 of the range)
 SHIFT_NAMES = ["sq", "sk", "sv", "sa", "so", "swo", "sf1", "sf2"]
 
 # 1/x mantissa table: round(16 / (1 + f/8)), f = 3 bits below the leading one
@@ -100,9 +107,8 @@ class Layer:
 class Weights:
     emb: list           # [V][16] tied input/output embedding
     layers: list        # [Layer]
-    s_emb: int = 6
-    alibi: tuple = (0, 2)  # per-head slope exponent: bias = (t-p) << alibi[h]
-    sample: int = 0        # 0 = greedy argmax; n > 0 = Gumbel-max sampling, noise << (n-1)
+    s_emb: int = S_EMB
+    sample: int = 0        # 0 = greedy argmax; nonzero = Gumbel-max sampling (noise << NOISE_SH)
 
     @property
     def vocab(self) -> int:
@@ -137,7 +143,7 @@ def forward_token(w: Weights, tok: int, t: int, cache: KVCache, trace=None):
         if trace is not None:
             trace.setdefault((l, name), []).append(raw)
 
-    x = [sat(v * (1 << w.s_emb), 12) for v in w.emb[tok]]
+    x = [sat(v * (1 << w.s_emb), XB) for v in w.emb[tok]]
     for l, L in enumerate(w.layers):
         S = L.shifts
         e, m = _norm(x)
@@ -168,7 +174,7 @@ def forward_token(w: Weights, tok: int, t: int, cache: KVCache, trace=None):
                 s = sum(qh[j] * cache.k[l][h][p][j] for j in range(DH))
                 rec("s", l, s)
                 s1 = sat(pscale(s, UNITY, S["sa"]), 12)
-                scores.append(sat(s1 - ((t - p) << w.alibi[h]), 12))
+                scores.append(sat(s1 - ((t - p) << ALIBI[h]), 12))
             mx = -2048
             for sc in scores:
                 mx = max(mx, sc)
@@ -178,7 +184,7 @@ def forward_token(w: Weights, tok: int, t: int, cache: KVCache, trace=None):
                 pv = exp2neg(mx - scores[p])
                 lsum += pv
                 for j in range(DH):
-                    accv[j] += pv * cache.v[l][h][p][j]
+                    accv[j] = sat(accv[j] + pv * cache.v[l][h][p][j], AB)
             le, lm = recip(lsum)
             for j in range(DH):
                 rec("o", l, accv[j] * lm / (1 << le))
@@ -187,7 +193,7 @@ def forward_token(w: Weights, tok: int, t: int, cache: KVCache, trace=None):
         for r in range(D):
             acc = sum(L.wo[r][i] * o[i] for i in range(D))
             rec("wo", l, acc)
-            x[r] = sat(x[r] + pscale(acc, UNITY, S["swo"]), 12)
+            x[r] = sat(x[r] + pscale(acc, UNITY, S["swo"]), XB)
 
         e, m = _norm(x)
         y = [0] * D
@@ -197,10 +203,10 @@ def forward_token(w: Weights, tok: int, t: int, cache: KVCache, trace=None):
             hj = pscale(acc, m, e + S["sf1"])
             hj = 0 if hj < 0 else 255 if hj > 255 else hj
             for i in range(D):
-                y[i] += hj * L.w2[i][j]
+                y[i] = sat(y[i] + hj * L.w2[i][j], AB)
         for i in range(D):
             rec("f2", l, y[i])
-            x[i] = sat(x[i] + pscale(y[i], UNITY, S["sf2"]), 12)
+            x[i] = sat(x[i] + pscale(y[i], UNITY, S["sf2"]), XB)
 
     if trace is not None:
         trace["x_final"] = list(x)
@@ -208,7 +214,7 @@ def forward_token(w: Weights, tok: int, t: int, cache: KVCache, trace=None):
     best, arg = None, 0
     for vv, a in enumerate(logits):
         if w.sample:   # Gumbel-max: argmax(logit + g) samples from softmax(logit * tau)
-            a += GUMBEL_LUT[cache.lfsr & 15] << (w.sample - 1)
+            a += GUMBEL_LUT[cache.lfsr & 15] << NOISE_SH
         cache.lfsr = lfsr_next(cache.lfsr)
         if best is None or a > best:
             best, arg = a, vv
@@ -237,7 +243,8 @@ def generate(w: Weights, prompt, n_new):
 def to_nibbles(w: Weights) -> list[int]:
     assert 1 <= len(w.layers) <= 15 and 1 <= w.vocab <= 127
     _check4(w.emb)
-    nib = [len(w.layers), w.vocab >> 4, w.vocab & 15, w.s_emb, w.alibi[0], w.alibi[1], w.sample, 0]
+    # header nibbles 4, 5 (ALiBi slopes in older images) are reserved and written as ALIBI
+    nib = [len(w.layers), w.vocab >> 4, w.vocab & 15, w.s_emb, ALIBI[0], ALIBI[1], w.sample, 0]
     for row in w.emb:
         nib += row
     for L in w.layers:
@@ -270,7 +277,7 @@ def from_flash_image(img: bytes) -> Weights:
     it = iter(nib)
     take = lambda n: [next(it) for _ in range(n)]
     s4 = lambda v: v - 16 if v & 8 else v
-    nl, vhi, vlo, s_emb, al0, al1, sample, _ = take(8)
+    nl, vhi, vlo, s_emb, _al0, _al1, sample, _ = take(8)
     vocab = vhi * 16 + vlo
     emb = [[s4(v) for v in take(D)] for _ in range(vocab)]
     layers = []
@@ -284,7 +291,7 @@ def from_flash_image(img: bytes) -> Weights:
             for i, v in enumerate(take(D)):
                 w2[i][j] = s4(v)
         layers.append(Layer(wqkv, wo, w1, w2, shifts))
-    return Weights(emb, layers, s_emb=s_emb, alibi=(al0, al1), sample=sample)
+    return Weights(emb, layers, s_emb=s_emb, sample=sample)
 
 
 def layer_nibbles() -> int:
@@ -299,7 +306,7 @@ def random_weights(seed=1, vocab=48, n_layers=2) -> Weights:
         return [[rnd.randint(-8, 7) for _ in range(c)] for _ in range(r)]
 
     layers = [Layer(mat(3 * D, D), mat(D, D), mat(F, D), mat(D, F)) for _ in range(n_layers)]
-    w = Weights(mat(vocab, D), layers, s_emb=6, alibi=(0, 2))
+    w = Weights(mat(vocab, D), layers)
     calibrate(w, [rnd.randrange(vocab) for _ in range(24)])
     return w
 

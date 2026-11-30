@@ -33,7 +33,10 @@ D, H, DH, F = sm.D, sm.H, sm.DH, sm.F
 RECIP = torch.tensor(sm.RECIP_LUT, dtype=torch.float32)
 EXPL = torch.tensor(sm.EXP_LUT, dtype=torch.float32)
 SHAKESPEARE = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
-LIMITS = {"sq": 100, "sk": 6, "sv": 6, "sa": 900, "so": 100, "swo": 600, "sf1": 200, "sf2": 600}
+_XS = 2.0 ** (sm.XB - 12)   # residual-range scale for the limits tuned at 12 bits
+LIMITS = {"sq": 100, "sk": 6, "sv": 6, "sa": 900, "so": 100, "swo": 600 * _XS, "sf1": 200, "sf2": 600 * _XS}
+XLO, XHI = -(1 << (sm.XB - 1)), (1 << (sm.XB - 1)) - 1
+ALO, AHI = -(1 << (sm.AB - 1)), (1 << (sm.AB - 1)) - 1
 
 
 # ---------------------------------------------------------------- STE helpers
@@ -53,6 +56,12 @@ def q_round_clamp(v_smooth, lo, hi):
     """Exact floor(v+0.5) then clamp, straight-through inside range."""
     exact = torch.clamp(torch.floor(v_smooth + 0.5), lo, hi)
     return ste(exact, torch.clamp(v_smooth, lo, hi))
+
+
+def acc_sat(v):
+    """AB-bit saturating accumulator. Exact whenever no partial sum overflows (the
+    hardware saturates every add); the final bit-exact check confirms it."""
+    return ste(torch.clamp(v, ALO, AHI), v)
 
 
 def recip_int(n):
@@ -75,16 +84,17 @@ def exp2neg_int(d):
 
 # ---------------------------------------------------------------- model
 class StreamFormerQAT(nn.Module):
-    def __init__(self, vocab, n_layers, s_emb=6, alibi=(0, 2)):
+    def __init__(self, vocab, n_layers, s_emb=sm.S_EMB):
         super().__init__()
-        self.vocab, self.n_layers, self.s_emb, self.alibi = vocab, n_layers, s_emb, alibi
+        self.vocab, self.n_layers, self.s_emb, self.alibi = vocab, n_layers, s_emb, sm.ALIBI
         init = lambda *s: nn.Parameter(torch.randn(*s) * 2.5)
         self.emb = init(vocab, D)
         self.wqkv = nn.ParameterList([init(3 * D, D) for _ in range(n_layers)])
         self.wo = nn.ParameterList([init(D, D) for _ in range(n_layers)])
         self.w1 = nn.ParameterList([init(F, D) for _ in range(n_layers)])
         self.w2 = nn.ParameterList([init(D, F) for _ in range(n_layers)])
-        self.log_temp = nn.Parameter(torch.tensor(math.log(1 / 4000.0)))
+        # softmax temperature is fixed by the on-chip noise shift: tau = 1 / (16 << NOISE_SH)
+        self.register_buffer("log_temp", torch.tensor(-math.log(16.0 * 2 ** sm.NOISE_SH)))
         self.shifts = [{k: 0 for k in sm.SHIFT_NAMES} for _ in range(n_layers)]
 
     @staticmethod
@@ -94,7 +104,7 @@ class StreamFormerQAT(nn.Module):
     def forward(self, tok, stats=None):
         B, T = tok.shape
         E = self.qw(self.emb)
-        x = q_round_clamp(E[tok] * 2.0 ** self.s_emb, -2048, 2047)
+        x = q_round_clamp(E[tok] * 2.0 ** self.s_emb, XLO, XHI)
         pos = torch.arange(T)
         dist = (pos[:, None] - pos[None, :]).float()             # t - p
         causal = dist >= 0
@@ -132,7 +142,7 @@ class StreamFormerQAT(nn.Module):
             p_smooth = 255.0 * torch.exp2(-d / 8) * causal
             p = ste(p_exact, p_smooth)
             lsum = p.sum(-1, keepdim=True)
-            accv = p @ v                                            # (B,H,T,DH)
+            accv = acc_sat(p @ v)                                   # (B,H,T,DH)
             le, lm = recip_int(lsum.detach())
             oscale = ste(lm / 2.0 ** le, 16.0 / torch.clamp(lsum, min=1))
             opre = accv * oscale
@@ -142,7 +152,7 @@ class StreamFormerQAT(nn.Module):
 
             acc = o @ self.qw(self.wo[l]).T
             rec(l, "wo", acc)
-            x = q_round_clamp(x + acc / 2.0 ** S["swo"], -2048, 2047)
+            x = q_round_clamp(x + acc / 2.0 ** S["swo"], XLO, XHI)
 
             n = x.abs().sum(-1, keepdim=True)
             e, m = recip_int(n.detach())
@@ -150,9 +160,9 @@ class StreamFormerQAT(nn.Module):
             pre = (x @ self.qw(self.w1[l]).T) * scale
             rec(l, "f1", pre)
             h = q_round_clamp(pre / 2.0 ** S["sf1"], 0, 255)
-            y = h @ self.qw(self.w2[l]).T
+            y = acc_sat(h @ self.qw(self.w2[l]).T)
             rec(l, "f2", y)
-            x = q_round_clamp(x + y / 2.0 ** S["sf2"], -2048, 2047)
+            x = q_round_clamp(x + y / 2.0 ** S["sf2"], XLO, XHI)
 
         logits = x @ E.T                                            # exact integer logits
         return logits * self.log_temp.exp()
@@ -176,7 +186,7 @@ class StreamFormerQAT(nn.Module):
         iw = lambda p: [[int(v) for v in row] for row in torch.clamp(torch.floor(p.detach() + 0.5), -8, 7).tolist()]
         layers = [sm.Layer(iw(self.wqkv[l]), iw(self.wo[l]), iw(self.w1[l]), iw(self.w2[l]),
                            dict(self.shifts[l])) for l in range(self.n_layers)]
-        return sm.Weights(iw(self.emb), layers, s_emb=self.s_emb, alibi=tuple(self.alibi))
+        return sm.Weights(iw(self.emb), layers, s_emb=self.s_emb)
 
 
 # ---------------------------------------------------------------- data
@@ -245,15 +255,16 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     torch.save(model.state_dict(), os.path.join(args.out, "model.pt"))
     w = model.to_weights()
-    # On-chip Gumbel-max sampling at temperature 1: the noise must be g / tau in
-    # integer-logit units; the table holds 16*g, so shift = log2(1 / (16 * tau)).
+    # On-chip Gumbel-max sampling at temperature 1: the noise is g / tau in integer-logit
+    # units; the table holds 16*g and the chip shifts it by NOISE_SH = log2(1 / (16 * tau)).
     tau = model.log_temp.exp().item()
-    w.sample = max(1, min(15, round(math.log2(1 / (16 * tau))) + 1))
+    w.sample = 1
     img = sm.flash_image(w)
     open(os.path.join(args.out, "weights.bin"), "wb").write(img)
     open(os.path.join(args.out, "weights.hex"), "w").write("\n".join(f"{b:02x}" for b in img) + "\n")
     json.dump({"chars": "".join(chars), "layers": args.layers, "shifts": model.shifts,
-               "s_emb": model.s_emb, "alibi": list(model.alibi), "sample": w.sample, "tau": tau},
+               "s_emb": model.s_emb, "alibi": list(model.alibi), "sample": w.sample, "tau": tau,
+               "xb": sm.XB, "ab": sm.AB},
               open(os.path.join(args.out, "model.json"), "w"), indent=1)
     print(f"flash image: {len(img)} bytes -> {args.out}/weights.bin")
 
@@ -262,7 +273,7 @@ def main():
     seq = val[:T]
     with torch.no_grad():
         tp = model(seq[None])[0].argmax(-1).tolist()
-    greedy = sm.Weights(w.emb, w.layers, w.s_emb, w.alibi, sample=0)
+    greedy = sm.Weights(w.emb, w.layers, w.s_emb, sample=0)
     gp = sm.run_sequence(greedy, seq.tolist())
     agree = sum(a == b for a, b in zip(tp, gp))
     acc = sum(a == b for a, b in zip(gp, val[1:T + 1].tolist())) / T

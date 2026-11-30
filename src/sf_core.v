@@ -41,15 +41,26 @@ module sf_core (
              S_WOWB = 5'd16, S_FFN1 = 5'd17, S_FFNH = 5'd18,  S_FFN2 = 5'd19,
              S_FRES = 5'd20, S_LOG = 5'd21,  S_LOGWB = 5'd22, S_DONE = 5'd23;
 
+  // ------------------------------------------------------------ number formats (see sfmodel.py)
+  localparam XB  = 12;              // residual stream x (signed, saturating)
+  localparam AB  = 16;              // accumulators (signed, saturating on every add)
+  localparam MW  = XB + 8;          // MAC: |logit| <= 2^(XB+6), plus noise < 2^13
+  localparam VW  = MW;              // post-scale input (MW >= AB)
+  localparam PW  = VW + 5;          // post-scale product incl. rounding term
+  localparam AOP = XB;              // MAC operand: x, q (s8) or p / h (u8); needs XB >= 9
+  localparam PRW = AOP + 4;         // MAC product
+  localparam [5:0] ZS = VW + 4;     // shifts >= ZS always round to 0
+
   reg [4:0] st;
   reg       start_s, start_q;   // 2-flop sync + edge detect
   reg [6:0] tok, t;
 
-  // header
-  reg [3:0] nl, s_emb, al0, al1, samp;
+  // header (ALiBi slopes and the noise shift are fixed in hardware)
+  reg [3:0] nl, s_emb;
+  reg       samp;               // 0 = greedy, 1 = Gumbel-max sampling
   reg [6:0] vocab;
   reg [3:0] sq, sk, sv, so, sf1;
-  reg [4:0] sa4, swo4, sf24;   // sa, swo, sf2 + 4 (unit-gain shifts, see pscale)
+  reg [4:0] sa4, swo4, sf24;    // sa, swo, sf2 + 4 (unit-gain shifts, see pscale)
 
   // loop state
   reg [3:0]  l;
@@ -61,8 +72,8 @@ module sf_core (
   reg        nret;
 
   // datapath
-  reg signed [21:0] mac;    // |sum| <= 16*2048*8 = 2^18; logit rows start from the Gumbel noise
-  reg signed [21:0] best;   // logit (+ Gumbel noise when sampling)
+  reg signed [MW-1:0] mac;  // logit rows start from the Gumbel noise
+  reg signed [MW-1:0] best; // logit (+ Gumbel noise when sampling)
   reg [15:0]        lfsr;
   reg [6:0]         arg;
   reg [15:0]        sum16;  // L1 norm sum, later softmax denominator (time-shared)
@@ -75,33 +86,42 @@ module sf_core (
   assign pos   = t;
 
   // ------------------------------------------------------------ helpers
-  // round-half-up((v * mt) >> s); |v * mt| < 2^24 so any s >= 26 gives 0.
+  // round-half-up((v * mt) >> s); |v * mt| < 2^(VW+3), so any s >= ZS gives 0.
   // mt is a recip() mantissa, encoded {is16, low3}: 16, or 8 + low3 (9..14), so
   // v*mt = v<<4 or (v<<3) + v*low3. (A plain v >> s is issued as mt = 16, s + 4,
   // which rounds identically.)
-  function automatic signed [25:0] pscale(input signed [19:0] v, input [3:0] mt, input [5:0] shamt);
-    reg signed [25:0] pp, vx;
+  localparam signed [PW-1:0] ONE = 1;
+  function automatic signed [PW-1:0] pscale(input signed [VW-1:0] v, input [3:0] mt, input [5:0] shamt);
+    reg signed [PW-1:0] pp, vx;
     begin
-      vx = {{6{v[19]}}, v};
+      vx = {{(PW-VW){v[VW-1]}}, v};
       if (mt[3]) pp = vx <<< 4;
       else       pp = (vx <<< 3) + vx * $signed({1'b0, mt[2:0]});
       if (shamt == 6'd0) pscale = pp;
-      else if (shamt >= 6'd26) pscale = 26'sd0;
-      else pscale = (pp + (26'sd1 <<< (shamt - 6'd1))) >>> shamt;
+      else if (shamt >= ZS) pscale = {PW{1'b0}};
+      else pscale = (pp + (ONE <<< (shamt - 6'd1))) >>> shamt;
     end
   endfunction
 
-  function automatic signed [11:0] sat12(input signed [25:0] v);
-    sat12 = (v > 26'sd2047) ? 12'sd2047 : (v < -26'sd2048) ? -12'sd2048 : v[11:0];
+  // saturation bounds, sized to the post-scale width so every compare is signed
+  localparam signed [PW-1:0] XMAX = (1 << (XB - 1)) - 1;
+  localparam signed [PW-1:0] XMIN = -(1 << (XB - 1));
+  localparam signed [PW-1:0] P2047 = 2047, M2048 = -2048, P255 = 255, P127 = 127,
+                             M128 = -128, P7 = 7, M8 = -8, Z0 = 0;
+  function automatic signed [XB-1:0] satx(input signed [PW-1:0] v);
+    satx = (v > XMAX) ? XMAX[XB-1:0] : (v < XMIN) ? XMIN[XB-1:0] : v[XB-1:0];
   endfunction
-  function automatic signed [7:0] sat8(input signed [25:0] v);
-    sat8 = (v > 26'sd127) ? 8'sd127 : (v < -26'sd128) ? -8'sd128 : v[7:0];
+  function automatic signed [11:0] sat12(input signed [PW-1:0] v);
+    sat12 = (v > P2047) ? 12'sd2047 : (v < M2048) ? -12'sd2048 : v[11:0];
   endfunction
-  function automatic [3:0] sat4(input signed [25:0] v);
-    sat4 = (v > 26'sd7) ? 4'd7 : (v < -26'sd8) ? 4'h8 : v[3:0];
+  function automatic signed [7:0] sat8(input signed [PW-1:0] v);
+    sat8 = (v > P127) ? 8'sd127 : (v < M128) ? -8'sd128 : v[7:0];
   endfunction
-  function automatic [7:0] relu8(input signed [25:0] v);
-    relu8 = (v < 26'sd0) ? 8'd0 : (v > 26'sd255) ? 8'd255 : v[7:0];
+  function automatic [3:0] sat4(input signed [PW-1:0] v);
+    sat4 = (v > P7) ? 4'd7 : (v < M8) ? 4'h8 : v[3:0];
+  endfunction
+  function automatic [7:0] relu8(input signed [PW-1:0] v);
+    relu8 = (v < Z0) ? 8'd0 : (v > P255) ? 8'd255 : v[7:0];
   endfunction
 
   // 1/n ~= mant / 2^(e+4); returns {e[3:0], mant} with mant encoded as in pscale
@@ -141,74 +161,81 @@ module sf_core (
   endfunction
 
   // ------------------------------------------------------------ state buffers (rings)
-  // x: one 16-word ring. A0 / A1: two 8-word, 19-bit rings that hold, by phase,
+  // x: one 16-word ring. A0 / A1: two 8-word, AB-bit rings that hold, by phase,
   //   QKV write-back : A0[i] = {k0_i, v0_i, k1_i, v1_i}   A1[i] = {q0_i, q1_i}
   //   attention h    : A0[i] = softmax(.)·v accumulator   A1[i] = {q0_i|o0_i, q1_i|o1_i}
   //   Wo             :                                    A1[i] = {o0_i, o1_i}
   //   FFN            : A0[i] = acc_i,  A1[i] = acc_{8+i}
   // (no separate q buffer: q only lives while the accumulators are half used)
-  wire signed [11:0] x_rd;
-  wire signed [18:0] a0_hd, a1_hd;
+  wire signed [XB-1:0] x_rd;
+  wire signed [AB-1:0] a0_hd, a1_hd;
 
   // byte of A1 that holds the current q / attention-output element
   wire        qb_sel = (st == S_WO) ? c[3] : (st == S_QKVWB) ? r[3] : h;
   wire signed [7:0] q_rd = qb_sel ? a1_hd[7:0] : a1_hd[15:8];
   // accumulator ring read in the current state (A1 only for the upper FFN half)
   wire        a_sel = (st == S_FFN2 || st == S_FRES) && c[3];
-  wire signed [18:0] a_rd = a_sel ? a1_hd : a0_hd;
+  wire signed [AB-1:0] a_rd = a_sel ? a1_hd : a0_hd;
 
   // ------------------------------------------------------------ shared multiplier
   wire signed [3:0] nib = m_rnib;
   wire [4:0] nib4 = {1'b0, m_rnib} + 5'd4;
-  reg  signed [11:0] a_op;
+  reg  signed [AOP-1:0] a_op;
   always @(*) begin
     case (st)
-      S_P1, S_P2K, S_WO: a_op = {{4{q_rd[7]}}, q_rd};
-      S_P2V, S_FFN2:     a_op = {4'b0, pv8};
+      S_P1, S_P2K, S_WO: a_op = {{(AOP-8){q_rd[7]}}, q_rd};
+      S_P2V, S_FFN2:     a_op = {{(AOP-8){1'b0}}, pv8};
       default:           a_op = x_rd;
     endcase
   end
-  wire signed [15:0] prod     = a_op * nib;
-  wire signed [21:0] mac_next = mac + {{6{prod[15]}}, prod};
-  // first contribution overwrites (no separate clear pass)
-  wire               a_first  = (st == S_P2V) ? (p == 7'd0) : (r == 7'd0);
-  wire signed [18:0] acc_next = (a_first ? 19'sd0 : a_rd) + {{3{prod[15]}}, prod};
+  wire signed [PRW-1:0] prod     = a_op * nib;
+  wire signed [MW-1:0]  mac_next = mac + {{(MW-PRW){prod[PRW-1]}}, prod};
+  // accumulators: first contribution overwrites (no clear pass), every add saturates
+  wire                  a_first  = (st == S_P2V) ? (p == 7'd0) : (r == 7'd0);
+  wire signed [AB:0]    a_base   = a_first ? {(AB+1){1'b0}} : {a_rd[AB-1], a_rd};
+  wire signed [AB:0]    a_sum    = a_base + {{(AB+1-PRW){prod[PRW-1]}}, prod};   // needs XB < 13
+  wire signed [AB-1:0]  acc_next = (a_sum[AB] == a_sum[AB-1]) ? a_sum[AB-1:0] :
+                                   {a_sum[AB], {(AB-1){~a_sum[AB]}}};
 
   // shared reciprocal (L1 norm or softmax denominator)
   wire [7:0] rc = recip(sum16);
 
   // ------------------------------------------------------------ shared post-scale unit
   wire [3:0] qkv_sh = (r < 7'd16) ? sq : (r < 7'd32) ? sk : sv;
-  reg signed [19:0] ps_v;
-  reg [3:0]         ps_m;
-  reg [5:0]         ps_s;
+  wire signed [VW-1:0] mac_v = mac;   // VW == MW
+  wire signed [VW-1:0] acc_v = {{(VW-AB){a_rd[AB-1]}}, a_rd};
+  reg signed [VW-1:0] ps_v;
+  reg [3:0]           ps_m;
+  reg [5:0]           ps_s;
   always @(*) begin
-    ps_v = mac[19:0]; ps_m = 4'b1000; ps_s = {1'b0, sa4};  // default: attention score (x1)
+    ps_v = mac_v; ps_m = 4'b1000; ps_s = {1'b0, sa4};  // default: attention score (x1)
     case (st)
       S_QKVWB: begin ps_m = nm; ps_s = {1'b0, ne} + {2'b0, qkv_sh}; end
       S_FFNH:  begin ps_m = nm; ps_s = {1'b0, ne} + {2'b0, sf1}; end
       S_WOWB:  ps_s = {1'b0, swo4};
-      S_ONRM:  begin ps_v = {a_rd[18], a_rd}; ps_m = rc[3:0]; ps_s = {2'b0, rc[7:4]} + {2'b0, so}; end
-      S_FRES:  begin ps_v = {a_rd[18], a_rd}; ps_s = {1'b0, sf24}; end
+      S_ONRM:  begin ps_v = acc_v; ps_m = rc[3:0]; ps_s = {2'b0, rc[7:4]} + {2'b0, so}; end
+      S_FRES:  begin ps_v = acc_v; ps_s = {1'b0, sf24}; end
       default: ;
     endcase
   end
-  wire signed [25:0] ps    = pscale(ps_v, ps_m, ps_s);
-  wire signed [11:0] x_upd = sat12({{14{x_rd[11]}}, x_rd} + ps);   // residual add
+  wire signed [PW-1:0] ps    = pscale(ps_v, ps_m, ps_s);
+  wire signed [PW-1:0] x_ext = {{(PW-XB){x_rd[XB-1]}}, x_rd};
+  wire signed [XB-1:0] x_upd = satx(x_ext + ps);   // residual add
 
   // ------------------------------------------------------------ attention score / softmax
-  wire [3:0]  al_h  = h ? al1 : al0;
+  // ALiBi: bias = (t - p) << {0, 2}[h]
   wire [6:0]  pdist = t - p;
-  wire [21:0] bias  = {15'd0, pdist} << al_h;
+  wire [8:0]  bias  = h ? {pdist, 2'b00} : {2'b00, pdist};
   wire signed [11:0] s1  = sat12(ps);
-  wire signed [11:0] sc2 = sat12($signed({{14{s1[11]}}, s1}) - $signed({4'd0, bias}));
+  wire signed [13:0] sc1 = {{2{s1[11]}}, s1} - $signed({5'd0, bias});
+  wire signed [11:0] sc2 = (sc1 < -14'sd2048) ? -12'sd2048 : sc1[11:0];
   wire [12:0] dexp = $signed({mmax[11], mmax}) - $signed({sc2[11], sc2});
   wire [7:0]  pnew = exp2neg(dexp);
 
-  wire [11:0] xabs = x_rd[11] ? -x_rd : x_rd;
+  wire [XB-1:0] xabs = x_rd[XB-1] ? -x_rd : x_rd;
 
   // ------------------------------------------------------------ on-chip sampling (Gumbel-max)
-  // argmax(logit + g), g = round(16 * -ln(-ln U)) << (samp-1), U from a 16-bit LFSR
+  // argmax(logit + g), g = round(16 * -ln(-ln U)) << 7, U from a 16-bit LFSR
   wire [15:0] lfsr_nx = {1'b0, lfsr[15:1]} ^ (lfsr[0] ? 16'hB400 : 16'h0000);
   reg signed [6:0] gumbel;
   always @(*) begin
@@ -219,7 +246,8 @@ module sf_core (
       4'd12: gumbel = 7'sd22; 4'd13: gumbel = 7'sd28; 4'd14: gumbel = 7'sd37;  default: gumbel = 7'sd55;
     endcase
   end
-  wire signed [21:0] noise = (samp == 4'd0) ? 22'sd0 : ($signed({{15{gumbel[6]}}, gumbel}) <<< (samp - 4'd1));
+  wire signed [MW-1:0] g_ext = {{(MW-7){gumbel[6]}}, gumbel};
+  wire signed [MW-1:0] noise = samp ? (g_ext <<< 7) : 0;
 
   // ------------------------------------------------------------ memory request
   always @(*) begin
@@ -249,8 +277,10 @@ module sf_core (
   // is back at word 0 whenever a new phase starts.
   wire x_rot = ((st == S_EMB || st == S_QKV || st == S_FFN1 || st == S_LOG) && m_ack) ||
                st == S_NORM || st == S_WOWB || st == S_FRES;
-  wire [11:0] x_tail = (st == S_EMB) ? sat12($signed({{22{nib[3]}}, nib}) <<< s_emb) :
-                       (st == S_WOWB || st == S_FRES) ? x_upd : x_rd;
+  wire signed [PW-1:0] nib_x = {{(PW-4){nib[3]}}, nib};
+  wire signed [PW-1:0] emb_x = nib_x <<< s_emb;
+  wire [XB-1:0] x_tail = (st == S_EMB) ? satx(emb_x) :
+                         (st == S_WOWB || st == S_FRES) ? x_upd : x_rd;
 
   wire qkv_q = (st == S_QKVWB) && (r < 7'd16);   // QKV write-back of a q row
   wire ffn_a = (st == S_FFN2 && m_ack) || st == S_FRES;
@@ -263,23 +293,22 @@ module sf_core (
   // A0 during QKV write-back: insert the k / v nibble (r = 16..47 -> k0, k1, v0, v1)
   wire [3:0]  kv_n   = sat4(ps);
   wire [1:0]  kv_f   = {r[5], r[3]};   // 00 k0 [15:12], 01 k1 [7:4], 10 v0 [11:8], 11 v1 [3:0]
-  wire [18:0] a0_kv  = {a0_hd[18:16],
-                        kv_f == 2'd0 ? kv_n : a0_hd[15:12],
+  wire [15:0] a0_kv  = {kv_f == 2'd0 ? kv_n : a0_hd[15:12],
                         kv_f == 2'd2 ? kv_n : a0_hd[11:8],
                         kv_f == 2'd1 ? kv_n : a0_hd[7:4],
                         kv_f == 2'd3 ? kv_n : a0_hd[3:0]};
-  wire [18:0] a0_tail = (st == S_P2V || st == S_FFN2) ? acc_next :
-                        (st == S_QKVWB) ? a0_kv : a0_hd;
+  wire [AB-1:0] a0_tail = (st == S_P2V || st == S_FFN2) ? acc_next :
+                          (st == S_QKVWB) ? a0_kv : a0_hd;
 
   // A1: insert q (QKV write-back) or the attention output (ONRM) into its byte
   wire [7:0]  q_new  = sat8(ps);
-  wire [18:0] a1_q   = qb_sel ? {a1_hd[18:8], q_new} : {a1_hd[18:16], q_new, a1_hd[7:0]};
-  wire [18:0] a1_tail = (st == S_FFN2) ? acc_next :
-                        (qkv_q || st == S_ONRM) ? a1_q : a1_hd;
+  wire [15:0] a1_q   = qb_sel ? {a1_hd[15:8], q_new} : {q_new, a1_hd[7:0]};
+  wire [AB-1:0] a1_tail = (st == S_FFN2) ? acc_next :
+                          (qkv_q || st == S_ONRM) ? a1_q : a1_hd;
 
-  sf_ring #(.W(12), .N(16)) u_x  (.clk(clk), .rot(x_rot),  .tail(x_tail),  .head(x_rd));
-  sf_ring #(.W(19), .N(8))  u_a0 (.clk(clk), .rot(a0_rot), .tail(a0_tail), .head(a0_hd));
-  sf_ring #(.W(19), .N(8))  u_a1 (.clk(clk), .rot(a1_rot), .tail(a1_tail), .head(a1_hd));
+  sf_ring #(.W(XB), .N(16)) u_x  (.clk(clk), .rot(x_rot),  .tail(x_tail),  .head(x_rd));
+  sf_ring #(.W(AB), .N(8))  u_a0 (.clk(clk), .rot(a0_rot), .tail(a0_tail), .head(a0_hd));
+  sf_ring #(.W(AB), .N(8))  u_a1 (.clk(clk), .rot(a1_rot), .tail(a1_tail), .head(a1_hd));
 
   // ------------------------------------------------------------ sequencer (control, reset)
   always @(posedge clk or negedge rst_n) begin
@@ -447,9 +476,7 @@ module sf_core (
       S_HDR: if (m_ack) begin
         case (c[2:0])
           3'd3: s_emb <= m_rnib;
-          3'd4: al0 <= m_rnib;
-          3'd5: al1 <= m_rnib;
-          3'd6: samp <= m_rnib;
+          3'd6: samp <= (m_rnib != 4'd0);
           default: ;
         endcase
       end
@@ -467,26 +494,26 @@ module sf_core (
       S_NORMF: begin
         ne <= {1'b0, rc[7:4]};
         nm <= rc[3:0];
-        mac <= 22'sd0;
+        mac <= {MW{1'b0}};
       end
 
       S_QKV, S_P2K, S_WO, S_FFN1, S_LOG: if (m_ack) mac <= mac_next;
 
-      S_QKVWB, S_P2PV, S_WOWB, S_FFNH: mac <= 22'sd0;
+      S_QKVWB, S_P2PV, S_WOWB, S_FFNH: mac <= {MW{1'b0}};
 
       S_ACLR: begin
-        mmax <= -12'sd2048; mac <= 22'sd0; sum16 <= 16'd0;
+        mmax <= -12'sd2048; mac <= {MW{1'b0}}; sum16 <= 16'd0;
       end
 
       S_P1: if (m_ack) begin
         if (!c[3]) mac <= mac_next;
         if (c == 4'd15) begin
           if (sc2 > mmax) mmax <= sc2;
-          mac <= 22'sd0;
+          mac <= {MW{1'b0}};
         end
       end
 
-      S_ONRM: if (c == 4'd7 && h) mac <= 22'sd0;
+      S_ONRM: if (c == 4'd7 && h) mac <= {MW{1'b0}};
 
       S_FRES: if (c == 4'd15 && l == nl - 4'd1) mac <= noise;
 
