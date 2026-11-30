@@ -51,6 +51,7 @@ module tt_um_mmzarif_streamformer (
 
   assign uo_out = {ready, tok_out};
 
-  wire _unused = &{ena, pos, 1'b0};
+  // uio[0,3,6,7] are outputs only (CS# / SCK); their input buffers are unused
+  wire _unused = &{ena, pos, uio_in[7:6], uio_in[3], uio_in[0], 1'b0};
 
 endmodule

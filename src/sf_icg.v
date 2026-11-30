@@ -15,9 +15,13 @@ module sf_icg (
     input  wire en,
     output wire gclk
 );
+  // The power pins are hooked up by the PnR flow (they only exist in the
+  // power-aware cell models the linter reads).
+  /* verilator lint_off PINMISSING */
   sky130_fd_sc_hd__dlclkp_1 cg (
       .CLK (clk),
       .GATE(en),
       .GCLK(gclk)
   );
+  /* verilator lint_on PINMISSING */
 endmodule
